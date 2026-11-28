@@ -159,6 +159,28 @@ std::string base_name(std::string_view path) {
   return std::string(path.substr(slash == std::string_view::npos ? 0 : slash + 1));
 }
 
+void remove_old_versions(Storage& storage, const std::string& keep, std::string_view name,
+                         std::string_view version, std::string_view product) {
+  if (name.empty() || version.empty() || product.empty()) return;
+  for (const auto& dir : {"fm1-card/firmwares", "firmwares"}) {
+    const std::string base = storage.path(dir);
+    DIR* handle = opendir(base.c_str());
+    if (handle == nullptr) continue;
+    while (dirent* item = readdir(handle)) {
+      const std::string file = item->d_name;
+      if (file.size() < 6 || file.substr(file.size() - 5) != ".fwsc") continue;
+      const std::string path = base + "/" + file;
+      if (path == keep) continue;
+      const auto meta = read_local_metadata(path);
+      if (meta.name == name && meta.version != version && meta.product == product) {
+        std::remove(path.c_str());
+        std::remove((path + ".meta").c_str());
+      }
+    }
+    closedir(handle);
+  }
+}
+
 std::string sanitize_firmware_name(std::string name) {
   const auto slash = name.find_last_of("/\\");
   if (slash != std::string::npos) name.erase(0, slash + 1);
@@ -546,7 +568,8 @@ esp_err_t Net::upload_firmware(httpd_req_t* request) {
     httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "bad content length");
     return ESP_FAIL;
   }
-  const std::string final_path = storage_->path(std::string("fm1-card/firmwares/") + name);
+  std::string final_name = name;
+  std::string final_path = storage_->path(std::string("fm1-card/firmwares/") + final_name);
   const std::string temp_path = final_path + ".upload";
   std::FILE* file = std::fopen(temp_path.c_str(), "wb");
   if (file == nullptr) {
@@ -601,6 +624,23 @@ esp_err_t Net::upload_firmware(httpd_req_t* request) {
     return ESP_FAIL;
   }
   log("upload validated\n");
+  // The requested basename can be shared by FM-1 and SMK-37 packages. Keep
+  // those in separate files; only same-device packages overwrite.
+  std::string existing_product = read_local_metadata(final_path).product;
+  if (existing_product.empty()) {
+    FileReader existing;
+    if (existing.open(final_path)) {
+      if (auto parsed = package::inspect(existing)) existing_product = parsed->product;
+    }
+  }
+  if (!existing_product.empty() && existing_product != layout->product) {
+    const std::string suffix =
+        catalog::device_from_product(layout->product) == catalog::Device::Smk37 ? "-smk37" : "-fm1";
+    const std::string stem =
+        ends_with(final_name, ".fwsc") ? final_name.substr(0, final_name.size() - 5) : final_name;
+    final_name = stem + suffix + ".fwsc";
+    final_path = storage_->path(std::string("fm1-card/firmwares/") + final_name);
+  }
   std::remove(final_path.c_str());
   if (std::rename(temp_path.c_str(), final_path.c_str()) != 0) {
     std::remove(temp_path.c_str());
@@ -647,12 +687,13 @@ esp_err_t Net::upload_firmware(httpd_req_t* request) {
       httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, saved.error().message.c_str());
       return ESP_FAIL;
     }
+    remove_old_versions(*storage_, final_path, metadata.name, metadata.version, metadata.product);
   }
   log("upload saved\n");
   note_library_change();
   set_cors(request);
   httpd_resp_set_type(request, "application/json");
-  std::string body = "{\"ok\":true,\"name\":\"" + json_escape(name) +
+  std::string body = "{\"ok\":true,\"name\":\"" + json_escape(final_name) +
                      "\",\"size\":" + std::to_string(written) +
                      ",\"sha256\":" + (digest.empty() ? "null" : "\"" + digest + "\"") +
                      ",\"product\":\"" + json_escape(layout->product) + "\"}";
@@ -821,7 +862,7 @@ Result<void> Net::start_http() {
   config.server_port = 80;
   config.max_uri_handlers = 12;
   config.max_open_sockets = 4;
-  config.stack_size = 20480;
+  config.stack_size = 12288;
   config.lru_purge_enable = true;
   httpd_handle_t server = nullptr;
   if (httpd_start(&server, &config) != ESP_OK) {
