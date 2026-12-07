@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <string_view>
+#include <utility>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -536,29 +538,30 @@ esp_err_t Net::upload_firmware(httpd_req_t* request) {
   if (query_len > 0 && query_len < 1024) {
     std::string query(query_len + 1, '\0');
     if (httpd_req_get_url_query_str(request, query.data(), query.size()) == ESP_OK) {
+      // Same caps the catalog cache enforces (catalog.cpp kMax*); longer
+      // fields would bloat every .meta sidecar and the cached record.
+      constexpr std::pair<std::string_view, std::size_t> kFieldLimits[] = {
+          {"title", 80}, {"author", 80}, {"version", 40},
+          {"description", 240}, {"tags", 96}, {"id", 40}};
       char value[512]{};
-      if (httpd_query_key_value(query.c_str(), "title", value, sizeof(value)) == ESP_OK) {
-        posted.name = url_decode(value);
-        has_posted = true;
-      }
-      if (httpd_query_key_value(query.c_str(), "author", value, sizeof(value)) == ESP_OK) {
-        posted.author = url_decode(value);
-        has_posted = true;
-      }
-      if (httpd_query_key_value(query.c_str(), "version", value, sizeof(value)) == ESP_OK) {
-        posted.version = url_decode(value);
-        has_posted = true;
-      }
-      if (httpd_query_key_value(query.c_str(), "description", value, sizeof(value)) == ESP_OK) {
-        posted.what = url_decode(value);
-        has_posted = true;
-      }
-      if (httpd_query_key_value(query.c_str(), "tags", value, sizeof(value)) == ESP_OK) {
-        posted.tags = url_decode(value);
-        has_posted = true;
-      }
-      if (httpd_query_key_value(query.c_str(), "id", value, sizeof(value)) == ESP_OK) {
-        posted.id = url_decode(value);
+      for (const auto& [key, limit] : kFieldLimits) {
+        if (httpd_query_key_value(query.c_str(), key.data(), value, sizeof(value)) != ESP_OK) {
+          continue;
+        }
+        const std::string decoded = url_decode(value);
+        if (decoded.size() > limit) {
+          const std::string message = std::string(key) + " longer than " +
+                                      std::to_string(limit) + " characters";
+          set_cors(request);
+          httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, message.c_str());
+          return ESP_FAIL;
+        }
+        if (key == "title") posted.name = decoded;
+        else if (key == "author") posted.author = decoded;
+        else if (key == "version") posted.version = decoded;
+        else if (key == "description") posted.what = decoded;
+        else if (key == "tags") posted.tags = decoded;
+        else posted.id = decoded;
         has_posted = true;
       }
     }

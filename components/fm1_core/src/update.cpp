@@ -54,6 +54,12 @@ Result<ServeResult> serve(package::LogicalImage& image, const ReadFn& read, cons
 
     const auto span = std::span<uint8_t>(buffer.data(), request->length);
     auto got = image.read(request->address, span);
+    // A transient read error must not abort the write phase: a half-served
+    // flash bricks the unit. The device re-asks if no answer arrives.
+    for (int retry = 0; !got && retry < 3; ++retry) {
+      delay(std::chrono::milliseconds(50));
+      got = image.read(request->address, span);
+    }
     if (!got) {
       return std::unexpected(got.error());
     }

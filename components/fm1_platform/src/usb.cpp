@@ -559,6 +559,9 @@ void UsbHost::probe_loop() {
       continue;
     }
     if (slot >= kMaxMidi) continue;
+    // A port claimed by the flash worker is mid-protocol; a handshake query or
+    // a stolen read here aborts the device's update loader mid-write.
+    if (claimed(slot)) continue;
     for (int attempt = 0; attempt < 3; ++attempt) {
       drain_sysex(slot);
       send_sysex(slot, fm1::midi::kHandshakeQuery);
@@ -579,6 +582,8 @@ void UsbHost::probe_loop() {
         ESP_LOGI(kTag, "MIDI %u identity %s", slot, identity->c_str());
         goto next_slot;
       }
+      // The flash worker may have claimed the port while we waited.
+      if (claimed(slot)) goto next_slot;
     }
   next_slot:
     continue;

@@ -258,9 +258,15 @@ void App::ui_loop() {
       dirty_ = true;
     }
     if (library_dirty_.exchange(false)) {
-      const bool filter_only = filter_refresh_;
-      filter_refresh_ = false;
-      refresh_library(false, !filter_only, true);
+      // A flash streams its package from SD; the library rescan competes for
+      // the card and heap, and an allocation failure aborts the board mid-write.
+      if (flash_.status().running) {
+        library_dirty_.store(true);
+      } else {
+        const bool filter_only = filter_refresh_;
+        filter_refresh_ = false;
+        refresh_library(false, !filter_only, true);
+      }
     }
 
     const uint64_t now = esp_timer_get_time() / 1000;
@@ -327,7 +333,8 @@ void App::net_loop() {
           set_message("Wi-Fi: " + started.error().message, true, 15'000);
         } else if (net_.wifi_connected()) {
           set_message("Wi-Fi connected", false, 10'000);
-          library_dirty_ = true;
+          // The catalog is manifest-only since 4bbda5b: connecting to Wi-Fi
+          // changes nothing on the SD card, so no library rescan is needed.
         } else {
           set_message("Wi-Fi: still connecting...", false, 30'000);
         }
@@ -494,7 +501,6 @@ void App::net_loop() {
         if (!applied) {
           set_message("Wi-Fi: " + applied.error().message, true, 20'000);
         } else {
-          library_dirty_ = true;
           set_message("Wi-Fi connected: " + job.ssid, false, 10'000);
         }
         break;
